@@ -1,228 +1,212 @@
-
-name: Free Controlled Release
+name: CI PIPELINE
 
 on:
-  workflow_dispatch:
-    inputs:
-      target:
-        description: "Choose deployment target"
-        required: true
-        type: choice
-        options:
-          - staging
-          - production
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
 
-  # JOB 1: Validate deployment input
-  validate:
-    name: Validate Deployment Target
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Validate Target
-        shell: bash
-        env:
-          TARGET: ${{ inputs.target }}
-        run: |
-          set -e
-
-          if [[ "$TARGET" != "staging" && "$TARGET" != "production" ]]; then
-            echo "Invalid deployment target"
-            exit 1
-          fi
-
-          echo "Selected target: $TARGET"
-          echo "Validation successful!"
-
-  # JOB 2: Create one release package
-  package:
-    name: Build Release Package
-    needs: validate
+  # --------------------------------
+  # 1. Code Quality and Unit Testing
+  # --------------------------------
+  quality:
+    name: Code Quality and Unit Tests
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Verify Application Files
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Dependencies
         run: |
-          set -e
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
 
-          if [ ! -d "src" ]; then
-            echo "src directory not found"
-            exit 1
-          fi
+      - name: Run Unit Tests
+        run: python -m pytest -q
 
-          if [ ! -f "Dockerfile" ]; then
-            echo "Dockerfile not found"
-            exit 1
-          fi
+      - name: Check Code Style
+        run: python -m ruff check .
 
-          echo "Application files verified!"
 
-      - name: Create Release Package
+  # --------------------------------
+  # 2. Python Security Scanning
+  # --------------------------------
+  python-security:
+    name: Python Security and Dependencies
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Security Tools
         run: |
-          set -e
+          python -m pip install --upgrade pip
+          python -m pip install bandit pip-audit
 
-          mkdir -p release
+      - name: SAST Source Code Scan
+        run: python -m bandit -r src
 
-          tar -czf release/application.tar.gz src Dockerfile
+      - name: Dependency Vulnerability Audit
+        run: python -m pip_audit -r requirements.txt
 
-          cd release
 
-          sha256sum application.tar.gz > application.tar.gz.sha256
+  # --------------------------------
+  # 3. Git Secret Scanning
+  # --------------------------------
+  secret-scan:
+    name: Git History Secret Scan
+    runs-on: ubuntu-latest
 
-          echo "Release package created successfully!"
-          ls -lh
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Upload Release Artifact
+      - name: Install Gitleaks
+        run: |
+          VERSION=8.24.3
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install gitleaks /usr/local/bin/gitleaks
+
+      - name: Scan Git History
+        run: gitleaks detect --source . --redact --no-banner
+
+
+  # --------------------------------
+  # 4. Filesystem and IaC Scanning
+  # --------------------------------
+  filesystem-scan:
+    name: Trivy Filesystem and Configuration Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg
+
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | \
+            gpg --dearmor | \
+            sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
+
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" | \
+            sudo tee /etc/apt/sources.list.d/trivy.list
+
+          sudo apt-get update
+          sudo apt-get install -y trivy
+
+      - name: Scan Repository
+        run: |
+          trivy fs \
+            --scanners vuln,misconfig,secret \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 .
+
+
+  # --------------------------------
+  # 5. Docker Build and Image Scan
+  # --------------------------------
+  container-scan:
+    name: Container Image Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker Image
+        run: |
+          docker build --pull --no-cache \
+            -t freecodes-demo:${{ github.sha }} .
+
+      - name: Install Trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg
+
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | \
+            gpg --dearmor | \
+            sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
+
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" | \
+            sudo tee /etc/apt/sources.list.d/trivy.list
+
+          sudo apt-get update
+          sudo apt-get install -y trivy
+
+      - name: Scan Docker Image
+        run: |
+          trivy image \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            freecodes-demo:${{ github.sha }}
+
+
+  # --------------------------------
+  # 6. Software Bill of Materials
+  # --------------------------------
+  sbom:
+    name: Generate CycloneDX SBOM
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CycloneDX
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install cyclonedx-bom==8.0.1
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          cyclonedx-py requirements requirements.txt \
+            --output-format JSON \
+            --output-file sbom.json
+
+      - name: Verify SBOM
+        run: |
+          test -s sbom.json
+          echo "SBOM generated successfully"
+          ls -lh sbom.json
+
+      - name: Upload SBOM Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-${{ github.sha }}
-          path: release/
+          name: sbom-${{ github.sha }}
+          path: sbom.json
           if-no-files-found: error
           retention-days: 7
 
-  # JOB 3: Deploy to staging
-  staging:
-    name: Staging Deployment
-    needs: package
-    runs-on: ubuntu-latest
 
-    if: ${{ inputs.target == 'staging' || inputs.target == 'production' }}
 
-    steps:
-      - name: Download Release Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: app-${{ github.sha }}
-          path: release
-
-      - name: Verify Package Checksum
-        run: |
-          set -e
-
-          cd release
-
-          sha256sum -c application.tar.gz.sha256
-
-          echo "Package integrity verified!"
-
-      - name: Extract Application Package
-        run: |
-          mkdir -p staging-app
-
-          tar -xzf release/application.tar.gz -C staging-app
-
-          echo "Application package extracted successfully!"
-
-      - name: Simulate Staging Deployment
-        run: |
-          echo "================================"
-          echo "Starting STAGING deployment"
-          echo "================================"
-
-          echo "Deploying application package..."
-          echo "Application deployed successfully!"
-          echo "Staging deployment completed!"
-
-      - name: Staging Smoke Test
-        run: |
-          echo "Running staging smoke tests..."
-
-          echo "Checking application package..."
-          test -d staging-app/src
-          test -f staging-app/Dockerfile
-
-          echo "Staging smoke test PASSED!"
-
-  # JOB 4: Deploy to production
-  production:
-    name: Production Deployment
-    needs: staging
-    runs-on: ubuntu-latest
-
-    if: ${{ inputs.target == 'production' }}
-
-    concurrency:
-      group: production-deployment
-      cancel-in-progress: false
-
-    steps:
-      - name: Download Same Release Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: app-${{ github.sha }}
-          path: release
-
-      - name: Verify Package Checksum
-        run: |
-          set -e
-
-          cd release
-
-          sha256sum -c application.tar.gz.sha256
-
-          echo "Production package integrity verified!"
-
-      - name: Extract Application Package
-        run: |
-          mkdir -p production-app
-
-          tar -xzf release/application.tar.gz -C production-app
-
-          echo "Production package extracted successfully!"
-
-      - name: Simulate Production Deployment
-        run: |
-          echo "================================"
-          echo "Starting PRODUCTION deployment"
-          echo "================================"
-
-          echo "Deploying the same release package..."
-          echo "Application deployed successfully!"
-          echo "Production deployment completed!"
-
-      - name: Production Smoke Test
-        run: |
-          echo "Running production smoke tests..."
-
-          test -d production-app/src
-          test -f production-app/Dockerfile
-
-          echo "Production smoke test PASSED!"
-
-      - name: Release Summary
-        if: success()
-        run: |
-          echo "================================"
-          echo "RELEASE COMPLETED SUCCESSFULLY"
-          echo "================================"
-
-          echo "Commit: $GITHUB_SHA"
-          echo "Target: production"
-          echo "Deployment status: SUCCESS"
-
-  # JOB 5: Final staging summary
-  staging-summary:
-    name: Staging Release Summary
-    needs: staging
-    runs-on: ubuntu-latest
-
-    if: ${{ inputs.target == 'staging' && needs.staging.result == 'success' }}
-
-    steps:
-      - name: Release Summary
-        run: |
-          echo "================================"
-          echo "STAGING RELEASE COMPLETED"
-          echo "================================"
-
-          echo "Commit: $GITHUB_SHA"
-          echo "Target: staging"
-          echo "Deployment status: SUCCESS"
+          
