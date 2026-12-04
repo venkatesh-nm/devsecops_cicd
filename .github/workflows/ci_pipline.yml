@@ -1,9 +1,9 @@
 name: CI PIPELINE
 on:
   pull_request:
-    branches: [main]
+    branches: [Master]
   push:
-    branches: [main]
+    branches: [Master]
 
 permissions:
   contents: read
